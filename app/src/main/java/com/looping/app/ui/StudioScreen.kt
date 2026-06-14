@@ -32,6 +32,7 @@ import androidx.compose.ui.unit.dp
 import android.widget.Toast
 import com.looping.app.ui.components.DeviceSelector
 import com.looping.app.ui.components.LatencyPanel
+import com.looping.app.ui.components.LoopPanel
 import com.looping.app.ui.components.MetronomePanel
 import com.looping.app.ui.components.TrackRow
 import com.looping.app.ui.components.TransportBar
@@ -91,13 +92,28 @@ fun StudioScreen(vm: StudioViewModel) {
                     onToggle = vm::toggleMetronome,
                     onBpm = vm::setBpm
                 )
+                LoopPanel(
+                    loopEnabled = state.loopEnabled,
+                    loopBars = state.loopBars,
+                    loopSeconds = if (state.sampleRate > 0)
+                        state.loopLengthFrames.toDouble() / state.sampleRate else 0.0,
+                    onToggle = vm::toggleLoop,
+                    onBars = vm::setLoopBars
+                )
                 LatencyPanel(
                     latencyMs = state.latencyMs,
                     calibration = state.calibration,
                     onCalibrate = vm::calibrateLatency,
                     onManual = vm::setManualLatencyMs
                 )
-                DeviceSelector("Input (mic / USB)", state.inputs, state.selectedInputId, vm::selectInput)
+                DeviceSelector("Input (mic / USB / BT)", state.inputs, state.selectedInputId, vm::selectInput)
+                if (state.btScoConnecting) {
+                    Text(
+                        "Connecting Bluetooth SCO mic…",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.secondary
+                    )
+                }
                 DeviceSelector("Output (speaker / BT)", state.outputs, state.selectedOutputId, vm::selectOutput)
                 HorizontalDivider(modifier = Modifier.padding(vertical = 8.dp))
             }

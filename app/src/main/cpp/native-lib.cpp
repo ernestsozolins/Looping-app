@@ -121,6 +121,27 @@ Java_com_looping_app_audio_NativeAudioEngine_nativeSetMetronome(JNIEnv*, jobject
     engine(h)->setMetronome(bpm, beats, enabled == JNI_TRUE);
 }
 
+// ---- Looping (sound-on-sound) ----
+JNIEXPORT void JNICALL
+Java_com_looping_app_audio_NativeAudioEngine_nativeSetLoopEnabled(JNIEnv*, jobject, jlong h, jboolean e) {
+    engine(h)->setLoopEnabled(e == JNI_TRUE);
+}
+
+JNIEXPORT void JNICALL
+Java_com_looping_app_audio_NativeAudioEngine_nativeSetLoopLength(JNIEnv*, jobject, jlong h, jlong frames) {
+    engine(h)->setLoopLengthFrames(frames);
+}
+
+JNIEXPORT jlong JNICALL
+Java_com_looping_app_audio_NativeAudioEngine_nativeGetLoopLength(JNIEnv*, jobject, jlong h) {
+    return engine(h)->loopLengthFrames();
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_looping_app_audio_NativeAudioEngine_nativeIsLoopEnabled(JNIEnv*, jobject, jlong h) {
+    return engine(h)->loopEnabled() ? JNI_TRUE : JNI_FALSE;
+}
+
 // ---- Latency ----
 JNIEXPORT void JNICALL
 Java_com_looping_app_audio_NativeAudioEngine_nativeSetManualLatency(JNIEnv*, jobject, jlong h, jint frames) {

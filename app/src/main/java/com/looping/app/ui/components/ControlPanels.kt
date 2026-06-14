@@ -48,6 +48,39 @@ fun MetronomePanel(
 }
 
 @Composable
+fun LoopPanel(
+    loopEnabled: Boolean,
+    loopBars: Int,
+    loopSeconds: Double,
+    onToggle: () -> Unit,
+    onBars: (Int) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    Column(modifier = modifier.fillMaxWidth().padding(vertical = 6.dp)) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            FilterChip(selected = loopEnabled, onClick = onToggle, label = { Text("Loop (sound-on-sound)") })
+            if (loopEnabled && loopSeconds > 0) {
+                Text("  %.2fs cycle".format(loopSeconds), modifier = Modifier.padding(start = 8.dp))
+            }
+        }
+        Row(
+            modifier = Modifier.padding(top = 4.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text("Bars:", fontWeight = FontWeight.SemiBold)
+            listOf(1, 2, 4, 8).forEach { bars ->
+                FilterChip(
+                    selected = loopBars == bars,
+                    onClick = { onBars(bars) },
+                    label = { Text("$bars") }
+                )
+            }
+        }
+    }
+}
+
+@Composable
 fun LatencyPanel(
     latencyMs: Double,
     calibration: CalibrationState,

@@ -154,10 +154,18 @@ void AudioEngine::drainCommands() {
             case CmdType::StartRecord: {
                 Track* t = findTrack(c.id);
                 if (t) {
-                    const int64_t startAt = playhead_.load(std::memory_order_relaxed);
-                    // Latency compensation applied here: place the take earlier
-                    // by the round-trip latency so it aligns with the backing.
-                    t->beginRecording(startAt - latencyFrames_.load());
+                    const int64_t L = loopLengthFrames_.load();
+                    if (loopEnabled_.load() && L > 0) {
+                        // Sound-on-sound: a loop-resident take. Mic frames are
+                        // written wrapped (modulo L) with latency compensation
+                        // baked into the write index in onAudioReady().
+                        t->beginLoopRecording(0, L);
+                    } else {
+                        // Linear take. Latency compensation = place it earlier
+                        // by the round-trip latency so it aligns with the backing.
+                        t->beginRecording(playhead_.load(std::memory_order_relaxed)
+                                          - latencyFrames_.load());
+                    }
                     recordingTrack_ = t;
                     recording_.store(true);
                     transportPlaying_.store(true);
@@ -165,6 +173,12 @@ void AudioEngine::drainCommands() {
                 break;
             }
             case CmdType::StopRecord:
+                // If looping is armed but no length is set yet, the first linear
+                // take defines the loop length (classic looper behaviour).
+                if (recordingTrack_ && !recordingTrack_->isLoop() &&
+                    loopEnabled_.load() && loopLengthFrames_.load() == 0) {
+                    loopLengthFrames_.store(static_cast<int64_t>(recordingTrack_->length()));
+                }
                 recording_.store(false);
                 recordingTrack_ = nullptr;
                 break;
@@ -207,6 +221,8 @@ oboe::DataCallbackResult AudioEngine::onAudioReady(oboe::AudioStream* /*stream*/
 
     const int64_t ph = playhead_.load(std::memory_order_relaxed);
     const bool playing = transportPlaying_.load(std::memory_order_relaxed);
+    const int64_t loopLen = loopLengthFrames_.load(std::memory_order_relaxed);
+    const bool loop = loopEnabled_.load(std::memory_order_relaxed) && loopLen > 0;
 
     if (playing) {
         // ---- mix all timeline tracks into the stereo output ----
@@ -224,7 +240,10 @@ oboe::DataCallbackResult AudioEngine::onAudioReady(oboe::AudioStream* /*stream*/
             const int64_t len = static_cast<int64_t>(t->length());
 
             for (int32_t i = 0; i < frames; ++i) {
-                const int64_t local = (ph + i) - start;
+                // In loop mode every track repeats within the loop window, so a
+                // take shorter than the loop sounds only in its slice each cycle.
+                int64_t local = (ph + i) - start;
+                if (loop) local = ((local % loopLen) + loopLen) % loopLen;
                 if (local < 0 || local >= len) continue;
                 const float s = t->sampleAt(static_cast<size_t>(local));
                 out[i * 2]     += s * lg;
@@ -238,8 +257,17 @@ oboe::DataCallbackResult AudioEngine::onAudioReady(oboe::AudioStream* /*stream*/
     // (We mix into `out` above; we record from inputScratch_ below. They never
     //  cross, so Track N never captures Tracks 1..N-1.)
     if (recording_.load(std::memory_order_relaxed) && recordingTrack_) {
-        for (int32_t i = 0; i < framesRead; ++i) {
-            if (!recordingTrack_->pushFrame(inputScratch_[i])) break;  // capacity hit
+        if (recordingTrack_->isLoop()) {
+            // Wrapped, latency-compensated write into the loop window.
+            const int64_t L = recordingTrack_->loopLen();
+            const int64_t base = (((ph - latencyFrames_.load()) % L) + L) % L;
+            for (int32_t i = 0; i < framesRead; ++i) {
+                recordingTrack_->writeFrameAt(static_cast<size_t>((base + i) % L), inputScratch_[i]);
+            }
+        } else {
+            for (int32_t i = 0; i < framesRead; ++i) {
+                if (!recordingTrack_->pushFrame(inputScratch_[i])) break;  // capacity hit
+            }
         }
     }
 
@@ -250,7 +278,9 @@ oboe::DataCallbackResult AudioEngine::onAudioReady(oboe::AudioStream* /*stream*/
     }
 
     if (playing) {
-        playhead_.store(ph + frames, std::memory_order_relaxed);
+        int64_t next = ph + frames;
+        if (loop) next %= loopLen;     // wrap the playhead at the loop boundary
+        playhead_.store(next, std::memory_order_relaxed);
     }
     return oboe::DataCallbackResult::Continue;
 }
@@ -318,6 +348,18 @@ void AudioEngine::stopRecording() {
 void AudioEngine::setMetronome(double bpm, int beatsPerBar, bool enabled) {
     metronome_.configure(bpm, beatsPerBar, sampleRate_);
     metronome_.setEnabled(enabled);
+}
+
+// --------------------------------------------------------------------------
+// Looping (sound-on-sound)
+// --------------------------------------------------------------------------
+void AudioEngine::setLoopEnabled(bool enabled) {
+    loopEnabled_.store(enabled);
+    if (enabled) seek(0);            // start the cycle from the top
+}
+
+void AudioEngine::setLoopLengthFrames(int64_t frames) {
+    loopLengthFrames_.store(frames < 0 ? 0 : frames);
 }
 
 // --------------------------------------------------------------------------

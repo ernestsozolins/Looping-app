@@ -38,6 +38,8 @@ public:
     int64_t  startFrame() const { return startFrame_.load(std::memory_order_relaxed); }
     size_t   length()  const { return length_.load(std::memory_order_acquire); }
     size_t   capacity() const { return samples_.size(); }
+    int64_t  loopLen() const { return loopLen_.load(std::memory_order_relaxed); }
+    bool     isLoop()  const { return loopLen_.load(std::memory_order_relaxed) > 0; }
 
     const float* data() const { return samples_.data(); }
     float        sampleAt(size_t i) const { return samples_[i]; }
@@ -65,6 +67,21 @@ public:
         return true;
     }
 
+    // --- Sound-on-sound (loop-resident) recording ---
+    // The buffer is already zero-filled (constructor), so the take wraps inside
+    // a fixed loop window; un-punched regions stay silent. length is fixed to
+    // the loop length so the track always plays the full cycle.
+    void beginLoopRecording(int64_t startFrame, int64_t loopLen) {
+        startFrame_.store(startFrame, std::memory_order_relaxed);
+        loopLen_.store(loopLen, std::memory_order_relaxed);
+        length_.store(static_cast<size_t>(loopLen), std::memory_order_release);
+    }
+
+    // Write one frame at an absolute (already wrapped) index. Loop-record only.
+    void writeFrameAt(size_t idx, float mono) {
+        if (idx < samples_.size()) samples_[idx] = mono;
+    }
+
 private:
     const int32_t id_;
 
@@ -74,6 +91,7 @@ private:
     std::atomic<bool>    soloed_{false};
     std::atomic<int64_t> startFrame_{0};   // global timeline frame where playback begins
     std::atomic<size_t>  length_{0};       // number of valid frames in samples_
+    std::atomic<int64_t> loopLen_{0};      // >0 => loop-resident (sound-on-sound)
 
     std::vector<float>   samples_;         // mono PCM, pre-allocated to capacity
 };

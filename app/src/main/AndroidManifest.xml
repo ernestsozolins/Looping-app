@@ -8,8 +8,10 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
 
-    <!-- Bluetooth output routing (A2DP/SCO selection) on Android 12+ -->
+    <!-- Bluetooth routing: A2DP output + SCO mic capture. -->
     <uses-permission android:name="android.permission.BLUETOOTH_CONNECT" />
+    <!-- Legacy SCO control (startBluetoothSco) on Android 8–11 -->
+    <uses-permission android:name="android.permission.BLUETOOTH" android:maxSdkVersion="30" />
 
     <!-- External USB audio interfaces (Zoom H2n and other UAC-class devices) -->
     <uses-feature android:name="android.hardware.usb.host" android:required="false" />

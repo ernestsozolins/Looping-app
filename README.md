@@ -178,6 +178,13 @@ never blocks on audio.
   drawn from a native peak envelope (no PCM copied across JNI for drawing).
 - **Overdub mode** — recording Track *N* plays Tracks *1..N-1* while capturing
   mic-only input.
+- **Sound-on-sound looping** — a fixed loop window (set from bars × BPM, or
+  auto-defined by the first take); the playhead wraps and every track repeats
+  each cycle. Overdubs punched in during looping are written *wrapped* into a
+  loop-resident track, latency-compensated, so they layer in time.
+- **Bluetooth mic capture (SCO)** — selecting a Bluetooth input brings up the
+  SCO link (mono; Oboe resamples) and routes capture to it; A2DP stays the
+  output/monitor path.
 - **Metronome / click** — customizable BPM and beats-per-bar, sample-accurate.
 - **Latency compensation** — analytic + loopback calibration + manual offset.
 - **USB & Bluetooth routing** — `AudioDevices` enumerates endpoints; the manifest
@@ -197,17 +204,27 @@ never blocks on audio.
 Requirements: `minSdk 26`, `targetSdk 34`, Oboe `1.9.0` (prefab), Kotlin `2.0.x`,
 Compose BOM `2024.09`.
 
-## 7. Suggested next steps / open questions
+## 7. How looping & Bluetooth capture work
 
-- **Sound-on-sound looping** (wrap-around overdub onto a fixed loop length) — the
-  engine already has a global frame clock to build this on.
-- **Move recording to a foreground service** with a notification so long takes
-  survive backgrounding (permission already declared).
+**Sound-on-sound (`AudioEngine.cpp`).** A loop is a window `[0, L)`; the playhead
+wraps (`next %= L`) and the mixer indexes every track modulo `L`, so each take —
+even one shorter than the loop — sounds in its slice every cycle. A loop-resident
+overdub uses `Track::beginLoopRecording(0, L)` (buffer pre-zeroed, so un-punched
+regions are silent) and mic frames are written **wrapped** at
+`((playhead − latency) % L)` so layering stays in time. `L` comes from
+bars × beats × `framesPerBeat`, or is auto-set from the first take's length.
+
+**Bluetooth SCO (`BluetoothSco.kt`).** A2DP is output-only, so a BT mic needs the
+SCO link. On Android 12+ we call `setCommunicationDevice(SCO)` (synchronous); on
+8–11 we `startBluetoothSco()` and wait for `SCO_AUDIO_STATE_CONNECTED`. Once up,
+the SCO input device id is handed to Oboe and the engine restarts on it.
+
+## 8. Suggested next steps
+
+- **Foreground service** with a notification so long takes survive backgrounding
+  (permission already declared).
 - **Per-track non-destructive trim/move** on the timeline (drag `startFrame`).
-- **24-bit / float WAV** export option for higher-fidelity stems.
-- **SAF export** — let the user pick an output folder; the native writer is
-  path-based, so the Kotlin layer copies the app-private files out.
-- For Bluetooth capture you must use **SCO** (mono, low quality); A2DP is
-  output-only. Decide whether to support BT mics or restrict capture to
-  USB/internal.
+- **Per-loop overdub layering** (sum into one loop buffer instead of one track
+  per pass) as an alternative to the current track-per-pass model.
+- **24-bit / float WAV** export and **SAF**-based "export to folder".
 ```

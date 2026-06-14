@@ -55,6 +55,12 @@ class NativeAudioEngine {
     fun setMetronome(bpm: Double, beatsPerBar: Int, enabled: Boolean) =
         nativeSetMetronome(handle, bpm, beatsPerBar, enabled)
 
+    // Looping (sound-on-sound)
+    fun setLoopEnabled(enabled: Boolean) = nativeSetLoopEnabled(handle, enabled)
+    fun setLoopLengthFrames(frames: Long) = nativeSetLoopLength(handle, frames)
+    fun loopLengthFrames(): Long = nativeGetLoopLength(handle)
+    fun isLoopEnabled(): Boolean = nativeIsLoopEnabled(handle)
+
     // Latency compensation
     fun setManualLatencyFrames(frames: Int) = nativeSetManualLatency(handle, frames)
     fun latencyFrames(): Int = nativeGetLatencyFrames(handle)
@@ -94,6 +100,10 @@ class NativeAudioEngine {
     private external fun nativeStopRecording(h: Long)
     private external fun nativeIsRecording(h: Long): Boolean
     private external fun nativeSetMetronome(h: Long, bpm: Double, beats: Int, enabled: Boolean)
+    private external fun nativeSetLoopEnabled(h: Long, enabled: Boolean)
+    private external fun nativeSetLoopLength(h: Long, frames: Long)
+    private external fun nativeGetLoopLength(h: Long): Long
+    private external fun nativeIsLoopEnabled(h: Long): Boolean
     private external fun nativeSetManualLatency(h: Long, frames: Int)
     private external fun nativeGetLatencyFrames(h: Long): Int
     private external fun nativeEstimateLatency(h: Long): Int

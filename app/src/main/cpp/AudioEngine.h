@@ -74,6 +74,12 @@ public:
     // Metronome ------------------------------------------------------------
     void setMetronome(double bpm, int beatsPerBar, bool enabled);
 
+    // Looping (sound-on-sound) --------------------------------------------
+    void setLoopEnabled(bool enabled);
+    void setLoopLengthFrames(int64_t frames);
+    bool loopEnabled() const { return loopEnabled_.load(); }
+    int64_t loopLengthFrames() const { return loopLengthFrames_.load(); }
+
     // Latency --------------------------------------------------------------
     void setManualLatencyFrames(int32_t frames) { latencyFrames_.store(frames); }
     int32_t latencyFrames() const { return latencyFrames_.load(); }
@@ -135,6 +141,10 @@ private:
     int32_t              pendingRecordId_ = 0;
 
     std::atomic<int32_t> latencyFrames_{0};
+
+    // Sound-on-sound loop state (read on audio thread)
+    std::atomic<bool>    loopEnabled_{false};
+    std::atomic<int64_t> loopLengthFrames_{0};
 
     Metronome metronome_;
     LatencyCalibrator calibrator_;

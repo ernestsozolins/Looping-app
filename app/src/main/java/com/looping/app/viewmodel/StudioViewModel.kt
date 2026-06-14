@@ -4,6 +4,7 @@ import android.app.Application
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.looping.app.audio.AudioDevices
+import com.looping.app.audio.BluetoothSco
 import com.looping.app.audio.NativeAudioEngine
 import com.looping.app.model.CalibrationState
 import com.looping.app.model.StudioUiState
@@ -27,6 +28,7 @@ class StudioViewModel(app: Application) : AndroidViewModel(app) {
 
     private val engine = NativeAudioEngine()
     private val devices = AudioDevices(app)
+    private val bluetoothSco = BluetoothSco(app)
 
     private val _state = MutableStateFlow(StudioUiState())
     val state: StateFlow<StudioUiState> = _state.asStateFlow()
@@ -63,7 +65,8 @@ class StudioViewModel(app: Application) : AndroidViewModel(app) {
                     it.copy(
                         playheadFrames = engine.playheadFrames(),
                         isPlaying = engine.isPlaying(),
-                        isRecording = engine.isRecording()
+                        isRecording = engine.isRecording(),
+                        loopLengthFrames = engine.loopLengthFrames()
                     )
                 }
                 if (_state.value.isRecording) refreshWaveforms()
@@ -158,6 +161,29 @@ class StudioViewModel(app: Application) : AndroidViewModel(app) {
         engine.setMetronome(_state.value.bpm, _state.value.beatsPerBar, on)
     }
 
+    // --- Looping (sound-on-sound) ---
+    fun toggleLoop() {
+        val on = !_state.value.loopEnabled
+        // If a length is already known (from bars or a first take), keep it;
+        // otherwise derive it from the current bars setting.
+        if (on && _state.value.loopLengthFrames == 0L) applyLoopBars(_state.value.loopBars)
+        engine.setLoopEnabled(on)
+        _state.update { it.copy(loopEnabled = on, loopLengthFrames = engine.loopLengthFrames()) }
+    }
+
+    fun setLoopBars(bars: Int) {
+        _state.update { it.copy(loopBars = bars) }
+        applyLoopBars(bars)
+    }
+
+    private fun applyLoopBars(bars: Int) {
+        val s = _state.value
+        val framesPerBeat = s.sampleRate * 60.0 / s.bpm
+        val frames = (framesPerBeat * s.beatsPerBar * bars).toLong()
+        engine.setLoopLengthFrames(frames)
+        _state.update { it.copy(loopLengthFrames = frames) }
+    }
+
     // --- Latency compensation ---
     fun setManualLatencyMs(ms: Double) {
         val frames = (ms / 1000.0 * _state.value.sampleRate).toInt()
@@ -179,9 +205,24 @@ class StudioViewModel(app: Application) : AndroidViewModel(app) {
 
     // --- Device routing ---
     fun selectInput(id: Int) {
-        engine.setInputDeviceId(id)
-        _state.update { it.copy(selectedInputId = id) }
-        restartEngine()
+        val ep = _state.value.inputs.firstOrNull { it.id == id }
+        if (ep?.isBluetooth == true) {
+            // A BT mic needs the SCO link up before Oboe can open that device.
+            _state.update { it.copy(btScoConnecting = true) }
+            bluetoothSco.start(
+                onReady = { scoId ->
+                    engine.setInputDeviceId(scoId)
+                    _state.update { it.copy(selectedInputId = id, btScoConnecting = false) }
+                    restartEngine()
+                },
+                onFail = { _state.update { it.copy(btScoConnecting = false) } }
+            )
+        } else {
+            bluetoothSco.stop()   // tear down SCO if it was previously active
+            engine.setInputDeviceId(id)
+            _state.update { it.copy(selectedInputId = id) }
+            restartEngine()
+        }
     }
 
     fun selectOutput(id: Int) {
@@ -192,7 +233,11 @@ class StudioViewModel(app: Application) : AndroidViewModel(app) {
 
     private fun restartEngine() {
         engine.stop()
-        engine.start()
+        if (engine.start()) {
+            _state.update {
+                it.copy(sampleRate = engine.sampleRate(), latencyFrames = engine.latencyFrames())
+            }
+        }
     }
 
     // --- Export ---
@@ -210,6 +255,7 @@ class StudioViewModel(app: Application) : AndroidViewModel(app) {
 
     override fun onCleared() {
         pollJob?.cancel()
+        bluetoothSco.stop()
         engine.release()
         super.onCleared()
     }
