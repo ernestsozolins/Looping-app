@@ -1,0 +1,8 @@
+<resources>
+    <!-- Base theme; Compose drives the actual colors via Material3. -->
+    <style name="Theme.Looping" parent="android:Theme.Material.NoActionBar">
+        <item name="android:statusBarColor">#0E0E12</item>
+        <item name="android:navigationBarColor">#0E0E12</item>
+        <item name="android:windowBackground">#0E0E12</item>
+    </style>
+</resources>

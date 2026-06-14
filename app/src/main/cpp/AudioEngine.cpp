@@ -1,0 +1,422 @@
+#include "AudioEngine.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+
+#include "Log.h"
+#include "WavIo.h"
+
+namespace looping {
+
+namespace {
+// Per-track recording capacity. Mono float => ~11.5 MB/min. Tunable; this is
+// the documented "memory permitting" ceiling for a single take.
+constexpr int kTrackCapacitySeconds = 180;
+
+// Equal-power pan: pan in [-1, +1] -> (left, right) gain.
+inline void panGains(float pan, float vol, float& l, float& r) {
+    const float theta = (std::clamp(pan, -1.0f, 1.0f) + 1.0f) * (static_cast<float>(M_PI) / 4.0f);
+    l = vol * std::cos(theta);
+    r = vol * std::sin(theta);
+}
+} // namespace
+
+AudioEngine::AudioEngine() {
+    tracks_.reserve(kMaxTracks);
+    inputScratch_.assign(kMaxFramesPerCallback, 0.0f);
+    metronome_.configure(120.0, 4, sampleRate_);
+}
+
+AudioEngine::~AudioEngine() {
+    stop();
+}
+
+// --------------------------------------------------------------------------
+// Lifecycle
+// --------------------------------------------------------------------------
+bool AudioEngine::start() {
+    if (outStream_) return true;       // already running
+    if (!openStreams()) return false;
+    // Seed the compensation with the analytic estimate; the user can refine it
+    // with the loopback calibration or a manual offset.
+    latencyFrames_.store(estimateRoundTripFrames());
+    LOGI("Engine started @ %d Hz, default latency %d frames",
+         sampleRate_, latencyFrames_.load());
+    return true;
+}
+
+void AudioEngine::stop() {
+    closeStreams();
+    reclaimRetired();
+}
+
+bool AudioEngine::openStreams() {
+    using namespace oboe;
+
+    // ---- OUTPUT (master clock, owns the callback) ----
+    AudioStreamBuilder out;
+    out.setDirection(Direction::Output)
+       ->setPerformanceMode(PerformanceMode::LowLatency)
+       ->setSharingMode(SharingMode::Exclusive)
+       ->setFormat(AudioFormat::Float)
+       ->setChannelCount(2)
+       ->setUsage(Usage::Media)
+       ->setDataCallback(this)
+       ->setErrorCallback(this);
+    if (requestedOutputDeviceId_ != kUnspecified) out.setDeviceId(requestedOutputDeviceId_);
+
+    Result r = out.openStream(outStream_);
+    if (r != Result::OK) {
+        LOGE("Failed to open output stream: %s", convertToText(r));
+        return false;
+    }
+    sampleRate_ = outStream_->getSampleRate();
+    metronome_.configure(120.0, 4, sampleRate_);
+
+    // Tighten the output buffer toward the lowest stable size.
+    outStream_->setBufferSizeInFrames(outStream_->getFramesPerBurst() * 2);
+
+    // ---- INPUT (drained non-blocking inside the output callback) ----
+    AudioStreamBuilder in;
+    in.setDirection(Direction::Input)
+      ->setPerformanceMode(PerformanceMode::LowLatency)
+      ->setSharingMode(SharingMode::Exclusive)
+      ->setFormat(AudioFormat::Float)
+      ->setChannelCount(1)
+      ->setSampleRate(sampleRate_)               // match the master clock
+      ->setSampleRateConversionQuality(SampleRateConversionQuality::Medium)
+      ->setInputPreset(InputPreset::Unprocessed)  // no AGC/noise-suppression on the mic
+      ->setErrorCallback(this);
+    if (requestedInputDeviceId_ != kUnspecified) in.setDeviceId(requestedInputDeviceId_);
+
+    r = in.openStream(inStream_);
+    if (r != Result::OK) {
+        LOGE("Failed to open input stream: %s", convertToText(r));
+        outStream_->close();
+        outStream_.reset();
+        return false;
+    }
+
+    // Start input first so frames are buffering before the output pulls them.
+    inStream_->requestStart();
+    outStream_->requestStart();
+    return true;
+}
+
+void AudioEngine::closeStreams() {
+    if (outStream_) { outStream_->stop(); outStream_->close(); outStream_.reset(); }
+    if (inStream_)  { inStream_->stop();  inStream_->close();  inStream_.reset();  }
+    transportPlaying_.store(false);
+    recording_.store(false);
+    recordingTrack_ = nullptr;
+}
+
+void AudioEngine::onErrorAfterClose(oboe::AudioStream* /*stream*/, oboe::Result error) {
+    // Triggered on USB unplug / Bluetooth route change / device disconnect.
+    LOGW("Stream error after close (%s) — reopening", oboe::convertToText(error));
+    closeStreams();
+    openStreams();
+}
+
+// --------------------------------------------------------------------------
+// Command queue (UI -> audio thread)
+// --------------------------------------------------------------------------
+Track* AudioEngine::findTrack(int32_t id) const {
+    for (const auto& t : tracks_) if (t && t->id() == id) return t.get();
+    return nullptr;
+}
+
+void AudioEngine::drainCommands() {
+    Command c;
+    while (commands_.pop(c)) {
+        switch (c.type) {
+            case CmdType::AddTrack:
+                if (tracks_.size() < kMaxTracks)
+                    tracks_.emplace_back(std::unique_ptr<Track>(c.track));
+                else
+                    retired_.push(c.track);   // over capacity: give it back to free
+                break;
+            case CmdType::RemoveTrack: {
+                for (size_t i = 0; i < tracks_.size(); ++i) {
+                    if (tracks_[i] && tracks_[i]->id() == c.id) {
+                        if (recordingTrack_ == tracks_[i].get()) {
+                            recordingTrack_ = nullptr;
+                            recording_.store(false);
+                        }
+                        retired_.push(tracks_[i].release());
+                        tracks_.erase(tracks_.begin() + i);
+                        break;
+                    }
+                }
+                break;
+            }
+            case CmdType::StartRecord: {
+                Track* t = findTrack(c.id);
+                if (t) {
+                    const int64_t startAt = playhead_.load(std::memory_order_relaxed);
+                    // Latency compensation applied here: place the take earlier
+                    // by the round-trip latency so it aligns with the backing.
+                    t->beginRecording(startAt - latencyFrames_.load());
+                    recordingTrack_ = t;
+                    recording_.store(true);
+                    transportPlaying_.store(true);
+                }
+                break;
+            }
+            case CmdType::StopRecord:
+                recording_.store(false);
+                recordingTrack_ = nullptr;
+                break;
+            case CmdType::Play:
+                transportPlaying_.store(true);
+                break;
+            case CmdType::Pause:
+                transportPlaying_.store(false);
+                break;
+            case CmdType::Seek:
+                playhead_.store(c.frame, std::memory_order_relaxed);
+                break;
+        }
+    }
+}
+
+void AudioEngine::reclaimRetired() {
+    Track* t = nullptr;
+    while (retired_.pop(t)) delete t;
+}
+
+// --------------------------------------------------------------------------
+// Audio callback (REAL-TIME — no locks, no allocation, no syscalls)
+// --------------------------------------------------------------------------
+oboe::DataCallbackResult AudioEngine::onAudioReady(oboe::AudioStream* /*stream*/,
+                                                   void* audioData,
+                                                   int32_t numFrames) {
+    auto* out = static_cast<float*>(audioData);
+    const int32_t frames = std::min(numFrames, kMaxFramesPerCallback);
+    std::memset(out, 0, sizeof(float) * static_cast<size_t>(numFrames) * 2);
+
+    drainCommands();
+
+    // Always drain the input stream (non-blocking) so it never overflows.
+    int32_t framesRead = 0;
+    if (inStream_) {
+        auto res = inStream_->read(inputScratch_.data(), frames, 0);
+        if (res) framesRead = res.value();
+    }
+
+    const int64_t ph = playhead_.load(std::memory_order_relaxed);
+    const bool playing = transportPlaying_.load(std::memory_order_relaxed);
+
+    if (playing) {
+        // ---- mix all timeline tracks into the stereo output ----
+        bool anySolo = false;
+        for (const auto& t : tracks_) if (t && t->soloed()) { anySolo = true; break; }
+
+        for (const auto& tp : tracks_) {
+            Track* t = tp.get();
+            if (!t || t->muted()) continue;
+            if (anySolo && !t->soloed()) continue;
+
+            float lg, rg;
+            panGains(t->pan(), t->volume(), lg, rg);
+            const int64_t start = t->startFrame();
+            const int64_t len = static_cast<int64_t>(t->length());
+
+            for (int32_t i = 0; i < frames; ++i) {
+                const int64_t local = (ph + i) - start;
+                if (local < 0 || local >= len) continue;
+                const float s = t->sampleAt(static_cast<size_t>(local));
+                out[i * 2]     += s * lg;
+                out[i * 2 + 1] += s * rg;
+            }
+        }
+        metronome_.render(out, frames, ph);
+    }
+
+    // ---- overdub capture: ONLY the live mic, no internal bleed ----
+    // (We mix into `out` above; we record from inputScratch_ below. They never
+    //  cross, so Track N never captures Tracks 1..N-1.)
+    if (recording_.load(std::memory_order_relaxed) && recordingTrack_) {
+        for (int32_t i = 0; i < framesRead; ++i) {
+            if (!recordingTrack_->pushFrame(inputScratch_[i])) break;  // capacity hit
+        }
+    }
+
+    // ---- loopback latency probe (only while calibrating) ----
+    if (calibrator_.active()) {
+        calibrator_.emitProbe(out, frames);
+        calibrator_.captureInput(inputScratch_.data(), framesRead);
+    }
+
+    if (playing) {
+        playhead_.store(ph + frames, std::memory_order_relaxed);
+    }
+    return oboe::DataCallbackResult::Continue;
+}
+
+// --------------------------------------------------------------------------
+// Transport
+// --------------------------------------------------------------------------
+void AudioEngine::play()  { commands_.push({CmdType::Play,  0, nullptr, 0}); }
+void AudioEngine::pause() { commands_.push({CmdType::Pause, 0, nullptr, 0}); }
+void AudioEngine::stopTransport() {
+    commands_.push({CmdType::Pause, 0, nullptr, 0});
+    commands_.push({CmdType::Seek,  0, nullptr, 0});
+}
+void AudioEngine::seek(int64_t frame) {
+    commands_.push({CmdType::Seek, 0, nullptr, frame});
+}
+
+// --------------------------------------------------------------------------
+// Tracks
+// --------------------------------------------------------------------------
+int32_t AudioEngine::createTrack() {
+    const int32_t id = nextTrackId_.fetch_add(1);
+    const size_t cap = static_cast<size_t>(kTrackCapacitySeconds) * sampleRate_;
+    auto* t = new Track(id, cap);       // allocation on the UI thread
+    if (!commands_.push({CmdType::AddTrack, id, t, 0})) {
+        delete t;
+        return -1;
+    }
+    reclaimRetired();
+    return id;
+}
+
+void AudioEngine::removeTrack(int32_t id) {
+    commands_.push({CmdType::RemoveTrack, id, nullptr, 0});
+    reclaimRetired();
+}
+
+void AudioEngine::setTrackVolume(int32_t id, float v) { if (auto* t = findTrack(id)) t->setVolume(v); }
+void AudioEngine::setTrackPan(int32_t id, float p)    { if (auto* t = findTrack(id)) t->setPan(p); }
+void AudioEngine::setTrackMuted(int32_t id, bool m)   { if (auto* t = findTrack(id)) t->setMuted(m); }
+void AudioEngine::setTrackSoloed(int32_t id, bool s)  { if (auto* t = findTrack(id)) t->setSoloed(s); }
+
+// NOTE: findTrack() is also touched here from the UI thread. The vector is only
+// structurally mutated on the audio thread, and scalar setters are atomic, so a
+// concurrent read of an element pointer is safe; the worst case during the exact
+// instant of an add/remove is a setter applied to nothing.
+
+// --------------------------------------------------------------------------
+// Recording / overdub
+// --------------------------------------------------------------------------
+int32_t AudioEngine::startRecording() {
+    const int32_t id = createTrack();
+    if (id < 0) return -1;
+    commands_.push({CmdType::StartRecord, id, nullptr, 0});
+    return id;
+}
+
+void AudioEngine::stopRecording() {
+    commands_.push({CmdType::StopRecord, 0, nullptr, 0});
+}
+
+// --------------------------------------------------------------------------
+// Metronome
+// --------------------------------------------------------------------------
+void AudioEngine::setMetronome(double bpm, int beatsPerBar, bool enabled) {
+    metronome_.configure(bpm, beatsPerBar, sampleRate_);
+    metronome_.setEnabled(enabled);
+}
+
+// --------------------------------------------------------------------------
+// Latency
+// --------------------------------------------------------------------------
+int32_t AudioEngine::estimateRoundTripFrames() {
+    auto latMs = [](const std::shared_ptr<oboe::AudioStream>& s) -> double {
+        if (!s) return 0.0;
+        auto r = s->calculateLatencyMillis();
+        if (r) return r.value();
+        // Fallback when timestamps are unavailable: buffer + one burst.
+        return 1000.0 * (s->getBufferSizeInFrames() + s->getFramesPerBurst())
+               / static_cast<double>(s->getSampleRate());
+    };
+    const double totalMs = latMs(outStream_) + latMs(inStream_);
+    return static_cast<int32_t>(std::lround(totalMs / 1000.0 * sampleRate_));
+}
+
+void AudioEngine::startLatencyCalibration() {
+    pause();                       // silence the timeline so the probe is clean
+    calibrator_.start(sampleRate_);
+}
+
+int32_t AudioEngine::pollCalibrationResult() {
+    const int32_t f = calibrator_.computeResultFrames();
+    if (f >= 0) latencyFrames_.store(f);
+    return f;
+}
+
+// --------------------------------------------------------------------------
+// Waveform + export
+// --------------------------------------------------------------------------
+int32_t AudioEngine::getTrackWaveform(int32_t id, float* outPeaks, int32_t maxPeaks) {
+    Track* t = findTrack(id);
+    if (!t || maxPeaks <= 0) return 0;
+    const int64_t len = static_cast<int64_t>(t->length());
+    if (len <= 0) return 0;
+
+    const int32_t buckets = static_cast<int32_t>(std::min<int64_t>(maxPeaks, len));
+    const int64_t per = std::max<int64_t>(1, len / buckets);
+    for (int32_t b = 0; b < buckets; ++b) {
+        float peak = 0.0f;
+        const int64_t s = b * per;
+        const int64_t e = std::min<int64_t>(s + per, len);
+        for (int64_t i = s; i < e; ++i) peak = std::max(peak, std::fabs(t->sampleAt(i)));
+        outPeaks[b] = peak;
+    }
+    return buckets;
+}
+
+int64_t AudioEngine::trackLengthFrames(int32_t id) const {
+    Track* t = findTrack(id);
+    return t ? static_cast<int64_t>(t->length()) : 0;
+}
+
+int64_t AudioEngine::trackStartFrame(int32_t id) const {
+    Track* t = findTrack(id);
+    return t ? t->startFrame() : 0;
+}
+
+bool AudioEngine::exportStem(int32_t id, const std::string& path) {
+    Track* t = findTrack(id);
+    if (!t) return false;
+    const int64_t len = static_cast<int64_t>(t->length());
+    const int64_t lead = std::max<int64_t>(0, t->startFrame());   // keep timeline alignment
+
+    std::vector<float> mono(static_cast<size_t>(lead + len), 0.0f);
+    for (int64_t i = 0; i < len; ++i) mono[static_cast<size_t>(lead + i)] = t->sampleAt(i);
+    return WavIo::writePcm16(path, mono.data(), lead + len, 1, sampleRate_);
+}
+
+bool AudioEngine::exportMaster(const std::string& path) {
+    // Determine song length from the furthest-reaching active track.
+    int64_t songLen = 0;
+    bool anySolo = false;
+    for (const auto& t : tracks_) if (t && t->soloed()) { anySolo = true; break; }
+    for (const auto& t : tracks_) {
+        if (!t) continue;
+        songLen = std::max(songLen, t->startFrame() + static_cast<int64_t>(t->length()));
+    }
+    if (songLen <= 0) return false;
+
+    std::vector<float> mix(static_cast<size_t>(songLen) * 2, 0.0f);
+    for (const auto& tp : tracks_) {
+        Track* t = tp.get();
+        if (!t || t->muted()) continue;
+        if (anySolo && !t->soloed()) continue;
+        float lg, rg; panGains(t->pan(), t->volume(), lg, rg);
+        const int64_t start = t->startFrame();
+        const int64_t len = static_cast<int64_t>(t->length());
+        for (int64_t i = 0; i < len; ++i) {
+            const int64_t g = start + i;
+            if (g < 0 || g >= songLen) continue;
+            const float s = t->sampleAt(i);
+            mix[static_cast<size_t>(g) * 2]     += s * lg;
+            mix[static_cast<size_t>(g) * 2 + 1] += s * rg;
+        }
+    }
+    return WavIo::writePcm16(path, mix.data(), songLen, 2, sampleRate_);
+}
+
+} // namespace looping

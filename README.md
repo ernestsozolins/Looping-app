@@ -1,0 +1,213 @@
+# Looping — Multi-track Overdub Looper for Android
+
+A low-latency, multi-track overdubbing/looping app built around a **Google Oboe
+(C++) full-duplex audio engine** with a **Jetpack Compose** UI. Record a primary
+take, then stack synchronized overdubs while the backing tracks play, with
+automatic **round-trip latency compensation** so every layer lines up.
+
+> Status: foundational scaffold. The audio engine, JNI bridge, latency
+> compensation, metronome, WAV export and the core multi-track UI are
+> implemented. It is structured to open and build in Android Studio.
+
+---
+
+## 1. Project structure
+
+```
+Looping-app/
+├── settings.gradle.kts            # modules + repositories
+├── build.gradle.kts               # top-level plugins
+├── gradle/libs.versions.toml      # version catalog (AGP, Kotlin, Compose, Oboe)
+├── app/
+│   ├── build.gradle.kts           # Android + Compose + CMake/NDK + Oboe (prefab)
+│   └── src/main/
+│       ├── AndroidManifest.xml     # RECORD_AUDIO, USB host, Bluetooth, low-latency features
+│       ├── res/xml/usb_audio_filter.xml   # UAC (class 0x01) device filter → Zoom H2n etc.
+│       │
+│       ├── cpp/                     # ── NATIVE AUDIO ENGINE (C++17 / Oboe) ──
+│       │   ├── CMakeLists.txt
+│       │   ├── AudioEngine.{h,cpp}   # full-duplex engine, mixer, transport, export
+│       │   ├── Track.h               # one mono track; lock-free, pre-allocated buffer
+│       │   ├── Metronome.{h,cpp}     # sample-accurate click, phase-locked to timeline
+│       │   ├── LatencyCalibrator.{h,cpp} # loopback cross-correlation latency measure
+│       │   ├── WavIo.{h,cpp}         # 16-bit PCM WAV writer (stems + master)
+│       │   ├── LockFreeQueue.h       # SPSC ring for UI→audio commands / retired tracks
+│       │   ├── Log.h
+│       │   └── native-lib.cpp        # ── JNI BRIDGE ──
+│       │
+│       └── java/com/looping/app/   # ── KOTLIN / COMPOSE ──
+│           ├── MainActivity.kt        # permission gate + Compose host
+│           ├── audio/
+│           │   ├── NativeAudioEngine.kt   # Kotlin facade over JNI
+│           │   └── AudioDevices.kt        # USB / internal / Bluetooth enumeration
+│           ├── model/TrackUiState.kt      # immutable UI state
+│           ├── viewmodel/StudioViewModel.kt  # state + polling, drives the engine
+│           └── ui/
+│               ├── StudioScreen.kt        # main screen
+│               ├── PermissionGate.kt
+│               ├── theme/Theme.kt
+│               └── components/             # TransportBar, TrackRow, WaveformView,
+│                                           # ControlPanels, DeviceSelector
+└── README.md
+```
+
+**Separation of concerns**
+- **C++ (cpp/)** — everything real-time: streams, mixing, recording, the timeline
+  clock. Never blocks, never allocates, never locks on the audio thread.
+- **JNI (native-lib.cpp)** — a thin, stateless handle-based bridge.
+- **Kotlin/Compose** — UI, view state, permissions, device selection, file/SAF
+  concerns. Talks to the engine only through non-blocking commands.
+
+---
+
+## 2. Audio engine (Oboe, full-duplex)
+
+`AudioEngine.cpp` opens **one output stream** (the master clock that owns the
+`onAudioReady` data callback) and **one input stream** that is *drained
+non-blocking from inside that callback* (`inStream_->read(buf, n, /*timeout*/0)`).
+This is Oboe's recommended **FullDuplexStream** pattern — a single audio thread,
+no second callback racing the first.
+
+Per callback the engine:
+1. drains the lock-free command queue (add/remove track, transport, record);
+2. reads available mic frames into a pre-sized scratch buffer;
+3. **mixes** every timeline track into the stereo output (per-track gain,
+   equal-power pan, mute, and solo precedence);
+4. renders the **metronome** (phase-locked to the same global frame counter);
+5. if recording, appends **mic-only** frames to the armed track — the output mix
+   and the record buffer never cross, so Track *N* never captures Tracks *1..N-1*
+   (no internal bleed);
+6. advances the global playhead.
+
+**Threading guarantees:** the audio thread owns the `Track` vector. The UI thread
+only pushes commands through a single-producer/single-consumer `LockFreeQueue`;
+track memory is allocated on the UI thread and freed back on the UI thread via a
+"retired" queue, so the callback performs **no allocation, no free, no lock, no
+syscall**. The per-track buffer is pre-allocated (`kTrackCapacitySeconds`), so
+`pushFrame` during recording never reallocates.
+
+**Dynamic track array:** `std::vector<std::unique_ptr<Track>>` reserved to
+`kMaxTracks` (512). "No limit (memory permitting)" is bounded by this reserve and
+the per-track capacity — both are single constants to tune.
+
+---
+
+## 3. Latency compensation (the critical part)
+
+### The problem
+When you overdub, you play along to what you *hear*. But what you hear is delayed:
+the backing track must travel `app → mixer → DAC → speaker/Bluetooth`
+(**output latency**), and your performance travels back
+`mic → ADC → app` (**input latency**). If we stored the incoming mic frames at the
+current playhead, the new take would land *late* by the full **round-trip latency**
+and drift out of time.
+
+### The fix — shift the take earlier by the measured round-trip
+Let the output callback be rendering output frame index **P** (the playhead). The
+mic frames we read *now* are the response to audio that physically left the
+speaker roughly `outputLatency` ago and took `inputLatency` to return — i.e. they
+correspond to backing-track frame:
+
+```
+B  ≈  P − (outputLatencyFrames + inputLatencyFrames)  =  P − roundTripFrames
+```
+
+So a mic frame captured at playhead **P** must be stored at the timeline position
+**P − roundTripFrames**. We achieve this exactly by placing the *whole take*
+earlier when recording begins:
+
+```cpp
+// AudioEngine.cpp, StartRecord handler:
+int64_t startAt = playhead_;                       // P0 when record begins
+track->beginRecording(startAt - latencyFrames_);   // startFrame shifted back
+// then frames are appended sequentially at local index 0,1,2,…
+```
+
+Proof it lines up: the *k*-th captured frame is appended at local index *k*, i.e.
+global frame `(startAt − latency) + k`. That same frame was read at playhead
+`≈ startAt + k`, and therefore corresponds to backing frame
+`(startAt + k) − roundTrip`. With `latency == roundTrip`, the two are equal — the
+overdub sits exactly where the performer intended. ✔
+
+Converting between units:
+
+```
+frames = ms / 1000 × sampleRate          ms = frames × 1000 / sampleRate
+```
+
+### Getting `roundTripFrames` — two paths, both provided
+1. **Analytic (automatic default).** On `start()` the engine seeds
+   `latencyFrames_` from Oboe's reported stream latencies
+   (`AudioStream::calculateLatencyMillis()`, falling back to
+   `(bufferSize + burst)/sampleRate`). See `estimateRoundTripFrames()`. Good for
+   wired paths; it cannot see acoustic/Bluetooth air delay.
+2. **Empirical loopback (auto-calibrate button).** `LatencyCalibrator` emits an
+   8 ms tone-burst probe into the output and records the input, then runs a
+   **normalised cross-correlation**; the lag of the correlation peak *is* the
+   round-trip in frames, capturing the *entire* real path including speaker →
+   air → mic and Bluetooth. Hold the phone mic near the speaker (or use a
+   loopback cable / the H2n monitor) and tap *Auto-calibrate*.
+3. **Manual override.** A 0–400 ms slider for fine-tuning (covers wired through
+   high-latency Bluetooth A2DP).
+
+---
+
+## 4. JNI bridge
+
+`native-lib.cpp` exposes the engine to Kotlin with a stateless, handle-based API
+(`nativeCreate()` returns the `AudioEngine*` as a `jlong`; every other call takes
+that handle). `NativeAudioEngine.kt` is the Kotlin facade. The UI triggers
+**Record / Play / Stop** like this:
+
+```kotlin
+// Record (creates a fresh track, plays the others, captures mic-only):
+val newTrackId = engine.startRecording()
+// Play / pause / stop the timeline:
+engine.play(); engine.pause(); engine.stopTransport()
+```
+
+All of these enqueue lock-free commands consumed by the audio thread — the UI
+never blocks on audio.
+
+---
+
+## 5. Features implemented
+
+- **Multi-track timeline UI** — add/record unlimited tracks (memory permitting),
+  each with **mute / solo / volume / equal-power pan** and a **live waveform**
+  drawn from a native peak envelope (no PCM copied across JNI for drawing).
+- **Overdub mode** — recording Track *N* plays Tracks *1..N-1* while capturing
+  mic-only input.
+- **Metronome / click** — customizable BPM and beats-per-bar, sample-accurate.
+- **Latency compensation** — analytic + loopback calibration + manual offset.
+- **USB & Bluetooth routing** — `AudioDevices` enumerates endpoints; the manifest
+  auto-launches on UAC USB attach; input/output device IDs are passed to Oboe.
+- **Export** — each track to an uncompressed `.wav` **stem** (timeline-aligned),
+  plus a mixed-down **master.wav** that respects mute/solo/volume/pan.
+
+## 6. Build & run
+
+1. Open the project in **Android Studio** (Koala+). It will install the matching
+   **NDK** and **CMake** on first sync.
+2. Connect a device (USB-audio + low latency needs real hardware; emulators are
+   poor for pro audio).
+3. Run. Grant the microphone permission. Optionally plug in the Zoom H2n (it is
+   auto-selected for input) and pair Bluetooth/wired headphones for monitoring.
+
+Requirements: `minSdk 26`, `targetSdk 34`, Oboe `1.9.0` (prefab), Kotlin `2.0.x`,
+Compose BOM `2024.09`.
+
+## 7. Suggested next steps / open questions
+
+- **Sound-on-sound looping** (wrap-around overdub onto a fixed loop length) — the
+  engine already has a global frame clock to build this on.
+- **Move recording to a foreground service** with a notification so long takes
+  survive backgrounding (permission already declared).
+- **Per-track non-destructive trim/move** on the timeline (drag `startFrame`).
+- **24-bit / float WAV** export option for higher-fidelity stems.
+- **SAF export** — let the user pick an output folder; the native writer is
+  path-based, so the Kotlin layer copies the app-private files out.
+- For Bluetooth capture you must use **SCO** (mono, low quality); A2DP is
+  output-only. Decide whether to support BT mics or restrict capture to
+  USB/internal.
+```

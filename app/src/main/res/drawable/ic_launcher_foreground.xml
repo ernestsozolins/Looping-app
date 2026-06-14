@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Concentric "loop" rings in the app accent color. -->
+    <path
+        android:strokeColor="#6C5CE7"
+        android:strokeWidth="4"
+        android:fillColor="#00000000"
+        android:pathData="M54,30 a24,24 0 1 1 -16,42" />
+    <path
+        android:strokeColor="#00CEC9"
+        android:strokeWidth="4"
+        android:fillColor="#00000000"
+        android:pathData="M54,42 a12,12 0 1 1 -8,21" />
+    <!-- Arrowhead closing the loop -->
+    <path
+        android:fillColor="#6C5CE7"
+        android:pathData="M38,68 l6,8 l8,-4 z" />
+</vector>

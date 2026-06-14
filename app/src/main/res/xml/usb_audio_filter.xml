@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- USB Audio Class (UAC). Base class 0x01 = Audio. Matches UAC-compliant
+         interfaces such as the Zoom H2n in "Audio Interface" mode. -->
+    <usb-device class="1" />
+</resources>
