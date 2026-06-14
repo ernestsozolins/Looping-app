@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "LatencyCalibrator.h"
@@ -122,6 +123,15 @@ private:
     bool openStreams();
     void closeStreams();
 
+    // Block pool: a background worker keeps a queue of pre-allocated, zeroed
+    // audio blocks topped up; the audio thread only pops ready blocks and
+    // installs them into the recording track, so it never allocates. Memory
+    // therefore scales with what is actually recorded.
+    void startBlockPool();
+    void stopBlockPool();                      // joins worker, frees pool
+    float* popFreeBlock();                     // audio thread
+    void provisionRecordingTrack(int32_t framesToWrite);  // audio thread
+
     // Streams
     std::shared_ptr<oboe::AudioStream> outStream_;
     std::shared_ptr<oboe::AudioStream> inStream_;
@@ -159,11 +169,20 @@ private:
     LockFreeQueue<Command, 1024> commands_;
     LockFreeQueue<Track*, 1024>  retired_;
 
+    // Block pool
+    LockFreeQueue<float*, 1024>  freeBlocks_;       // worker -> audio
+    LockFreeQueue<float*, 1024>  retiredBlocks_;    // audio -> reclaim (spine full)
+    std::atomic<int32_t>         freeBlockCount_{0};
+    std::thread                  poolThread_;
+    std::atomic<bool>            poolRunning_{false};
+
     // Audio-thread scratch (mono input), sized once.
     std::vector<float> inputScratch_;
 
     static constexpr size_t kMaxTracks = 512;          // reserve to avoid realloc
     static constexpr int32_t kMaxFramesPerCallback = 16384;
+    static constexpr int32_t kBlockPoolWatermark = 24;          // ~33 s ready ahead
+    static constexpr int32_t kProvisionBudgetPerCallback = 32;  // installs / callback
 };
 
 } // namespace looping

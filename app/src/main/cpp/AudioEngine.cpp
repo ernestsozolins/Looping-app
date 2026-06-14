@@ -1,8 +1,10 @@
 #include "AudioEngine.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstring>
+#include <new>
 
 #include "Log.h"
 #include "WavIo.h"
@@ -10,11 +12,12 @@
 namespace looping {
 
 namespace {
-// Per-track recording capacity. Mono float => ~11.5 MB/min. Tunable; this is
-// the documented "memory permitting" ceiling for a single take. Overridable at
-// build time (e.g. for tests) via -DLOOPING_TRACK_CAPACITY_SECONDS.
+// Per-track MAXIMUM length (the block spine is pre-sized to this). Memory is NOT
+// committed up front — blocks are allocated lazily as audio is recorded, so a
+// short take costs little. Overridable at build time (e.g. for tests) via
+// -DLOOPING_TRACK_CAPACITY_SECONDS.
 #ifndef LOOPING_TRACK_CAPACITY_SECONDS
-#define LOOPING_TRACK_CAPACITY_SECONDS 180
+#define LOOPING_TRACK_CAPACITY_SECONDS 600
 #endif
 constexpr int kTrackCapacitySeconds = LOOPING_TRACK_CAPACITY_SECONDS;
 
@@ -42,6 +45,7 @@ AudioEngine::~AudioEngine() {
 bool AudioEngine::start() {
     if (outStream_) return true;       // already running
     if (!openStreams()) return false;
+    startBlockPool();                  // begin pre-allocating audio blocks
     // Seed the compensation with the analytic estimate; the user can refine it
     // with the loopback calibration or a manual offset.
     latencyFrames_.store(estimateRoundTripFrames());
@@ -52,6 +56,13 @@ bool AudioEngine::start() {
 
 void AudioEngine::stop() {
     closeStreams();   // joins the audio callback — tracks_ is now ours alone
+    stopBlockPool();  // joins the pool worker and frees pooled blocks
+    // The callback is stopped, so drain any commands it never consumed; without
+    // this, Track allocations queued in pending AddTrack commands would leak.
+    Command c;
+    while (commands_.pop(c)) {
+        if (c.type == CmdType::AddTrack) delete c.track;
+    }
     reclaimRetired();
     // Compact away tombstoned tracks now that no callback can touch the vector.
     tracks_.erase(
@@ -127,6 +138,60 @@ void AudioEngine::onErrorAfterClose(oboe::AudioStream* /*stream*/, oboe::Result 
     LOGW("Stream error after close (%s) — reopening", oboe::convertToText(error));
     closeStreams();
     openStreams();
+}
+
+// --------------------------------------------------------------------------
+// Block pool (keeps allocation off the audio thread)
+// --------------------------------------------------------------------------
+void AudioEngine::startBlockPool() {
+    if (poolRunning_.exchange(true)) return;   // already running
+    poolThread_ = std::thread([this] {
+        while (poolRunning_.load(std::memory_order_acquire)) {
+            while (freeBlockCount_.load(std::memory_order_relaxed) < kBlockPoolWatermark) {
+                auto* blk = new (std::nothrow) float[Track::kBlockFrames]();  // zeroed
+                if (!blk) break;
+                if (!freeBlocks_.push(blk)) { delete[] blk; break; }
+                freeBlockCount_.fetch_add(1, std::memory_order_relaxed);
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+    });
+}
+
+void AudioEngine::stopBlockPool() {
+    poolRunning_.store(false, std::memory_order_release);
+    if (poolThread_.joinable()) poolThread_.join();
+    // Worker is gone and the callback is already stopped, so draining is safe.
+    float* b = nullptr;
+    while (freeBlocks_.pop(b)) delete[] b;
+    while (retiredBlocks_.pop(b)) delete[] b;
+    freeBlockCount_.store(0, std::memory_order_relaxed);
+}
+
+float* AudioEngine::popFreeBlock() {
+    float* b = nullptr;
+    if (freeBlocks_.pop(b)) {
+        freeBlockCount_.fetch_sub(1, std::memory_order_relaxed);
+        return b;
+    }
+    return nullptr;   // pool underrun (background worker fell behind)
+}
+
+void AudioEngine::provisionRecordingTrack(int32_t framesToWrite) {
+    if (!recording_.load(std::memory_order_relaxed) || !recordingTrack_) return;
+    Track* t = recordingTrack_;
+    // Linear: enough to cover the frames we're about to append. Loop: the whole
+    // cycle (installed progressively over the next few callbacks).
+    const size_t wanted = t->isLoop()
+        ? static_cast<size_t>(t->loopLen())
+        : t->length() + static_cast<size_t>(framesToWrite);
+
+    int budget = kProvisionBudgetPerCallback;
+    while (t->needsBlockFor(wanted) && budget-- > 0) {
+        float* blk = popFreeBlock();
+        if (!blk) break;                                    // underrun: try next callback
+        if (!t->installBlock(blk)) { retiredBlocks_.push(blk); break; }  // track full
+    }
 }
 
 // --------------------------------------------------------------------------
@@ -280,6 +345,9 @@ oboe::DataCallbackResult AudioEngine::onAudioReady(oboe::AudioStream* /*stream*/
     // ---- overdub capture: ONLY the live mic, no internal bleed ----
     // (We mix into `out` above; we record from inputScratch_ below. They never
     //  cross, so Track N never captures Tracks 1..N-1.)
+    // Make sure the take has backing blocks before writing — installs only
+    // (allocation happened on the pool worker), so the callback stays lock-free.
+    provisionRecordingTrack(framesRead);
     if (recording_.load(std::memory_order_relaxed) && recordingTrack_) {
         if (recordingTrack_->isLoop()) {
             // Wrapped, latency-compensated write into the loop window.
@@ -327,8 +395,10 @@ void AudioEngine::seek(int64_t frame) {
 // --------------------------------------------------------------------------
 int32_t AudioEngine::createTrack() {
     const int32_t id = nextTrackId_.fetch_add(1);
-    const size_t cap = static_cast<size_t>(kTrackCapacitySeconds) * sampleRate_;
-    auto* t = new Track(id, cap);       // allocation on the UI thread
+    // Max length the track can ever reach (sizes the cheap pointer spine only;
+    // the audio blocks themselves are allocated lazily while recording).
+    const size_t maxFrames = static_cast<size_t>(kTrackCapacitySeconds) * sampleRate_;
+    auto* t = new Track(id, maxFrames);   // spine allocation on the UI thread
     if (!commands_.push({CmdType::AddTrack, id, t, 0})) {
         delete t;
         return -1;

@@ -27,7 +27,7 @@ Looping-app/
 │       ├── cpp/                     # ── NATIVE AUDIO ENGINE (C++17 / Oboe) ──
 │       │   ├── CMakeLists.txt
 │       │   ├── AudioEngine.{h,cpp}   # full-duplex engine, mixer, transport, export
-│       │   ├── Track.h               # one mono track; lock-free, pre-allocated buffer
+│       │   ├── Track.h               # one mono track; lock-free, segmented block storage
 │       │   ├── Metronome.{h,cpp}     # sample-accurate click, phase-locked to timeline
 │       │   ├── LatencyCalibrator.{h,cpp} # loopback cross-correlation latency measure
 │       │   ├── WavIo.{h,cpp}         # 16-bit PCM WAV writer (stems + master)
@@ -79,16 +79,25 @@ Per callback the engine:
    (no internal bleed);
 6. advances the global playhead.
 
-**Threading guarantees:** the audio thread owns the `Track` vector. The UI thread
-only pushes commands through a single-producer/single-consumer `LockFreeQueue`;
-track memory is allocated on the UI thread and freed back on the UI thread via a
-"retired" queue, so the callback performs **no allocation, no free, no lock, no
-syscall**. The per-track buffer is pre-allocated (`kTrackCapacitySeconds`), so
-`pushFrame` during recording never reallocates.
+**Threading guarantees:** the audio thread owns the `Track` vector and only ever
+*appends* to it (capacity reserved → element pointers never move); an atomic
+`trackCount_` is published with release so UI-thread readers iterate `[0,count)`
+race-free. The UI thread issues structural changes through a single-producer/
+single-consumer `LockFreeQueue`; track removal *tombstones* (no erase) and memory
+is reclaimed only in `stop()`, when the callback is quiesced. The callback
+performs **no allocation, no free, no lock, no syscall**.
+
+**Memory scales with what you record.** Each `Track` stores audio in fixed-size
+**blocks** (`Track::kBlockFrames`, ~1.4 s) behind a pre-sized pointer spine, so a
+short take costs a couple of blocks rather than a fixed multi-minute buffer. A
+background **block-pool worker** keeps a watermark of pre-allocated, zeroed blocks
+ready; the audio thread only *pops* a ready block and installs its pointer when
+the take needs more room — allocation never happens on the audio thread. A 10 s
+overdub now uses ~2 MB instead of the old ~34 MB.
 
 **Dynamic track array:** `std::vector<std::unique_ptr<Track>>` reserved to
-`kMaxTracks` (512). "No limit (memory permitting)" is bounded by this reserve and
-the per-track capacity — both are single constants to tune.
+`kMaxTracks` (512). Each track's maximum length is set by
+`kTrackCapacitySeconds` (only the cheap spine is sized to it; blocks are lazy).
 
 ---
 
