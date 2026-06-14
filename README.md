@@ -185,6 +185,9 @@ never blocks on audio.
 - **Bluetooth mic capture (SCO)** — selecting a Bluetooth input brings up the
   SCO link (mono; Oboe resamples) and routes capture to it; A2DP stays the
   output/monitor path.
+- **Background-safe recording** — a `microphone`-typed foreground service with an
+  ongoing notification keeps the mic alive (and the process from being killed)
+  while the app is backgrounded during a take; its "Stop" action ends the take.
 - **Metronome / click** — customizable BPM and beats-per-bar, sample-accurate.
 - **Latency compensation** — analytic + loopback calibration + manual offset.
 - **USB & Bluetooth routing** — `AudioDevices` enumerates endpoints; the manifest
@@ -221,8 +224,6 @@ the SCO input device id is handed to Oboe and the engine restarts on it.
 
 ## 8. Suggested next steps
 
-- **Foreground service** with a notification so long takes survive backgrounding
-  (permission already declared).
 - **Per-track non-destructive trim/move** on the timeline (drag `startFrame`).
 - **Per-loop overdub layering** (sum into one loop buffer instead of one track
   per pass) as an alternative to the current track-per-pass model.

@@ -2,6 +2,7 @@ package com.looping.app
 
 import android.Manifest
 import android.content.pm.PackageManager
+import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -37,16 +38,37 @@ class MainActivity : ComponentActivity() {
                         )
                     }
 
+                    // Best-effort notification permission (Android 13+) so the
+                    // ongoing recording notification is visible; not required for
+                    // the foreground service to run.
+                    val notifLauncher = androidx.activity.compose.rememberLauncherForActivityResult(
+                        ActivityResultContracts.RequestPermission()
+                    ) { }
+                    fun maybeRequestNotifications() {
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                            ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS)
+                            != PackageManager.PERMISSION_GRANTED
+                        ) {
+                            notifLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                        }
+                    }
+
                     val launcher = androidx.activity.compose.rememberLauncherForActivityResult(
                         ActivityResultContracts.RequestPermission()
                     ) { ok ->
                         granted = ok
-                        if (ok) vm.onPermissionGranted()
+                        if (ok) {
+                            vm.onPermissionGranted()
+                            maybeRequestNotifications()
+                        }
                     }
 
                     if (granted) {
                         // Already granted across recompositions/relaunch.
-                        androidx.compose.runtime.LaunchedEffect(Unit) { vm.onPermissionGranted() }
+                        androidx.compose.runtime.LaunchedEffect(Unit) {
+                            vm.onPermissionGranted()
+                            maybeRequestNotifications()
+                        }
                         StudioScreen(vm)
                     } else {
                         PermissionGate(onRequest = { launcher.launch(Manifest.permission.RECORD_AUDIO) })

@@ -6,6 +6,7 @@ import androidx.lifecycle.viewModelScope
 import com.looping.app.audio.AudioDevices
 import com.looping.app.audio.BluetoothSco
 import com.looping.app.audio.NativeAudioEngine
+import com.looping.app.audio.RecordingService
 import com.looping.app.model.CalibrationState
 import com.looping.app.model.StudioUiState
 import com.looping.app.model.TrackUiState
@@ -95,6 +96,9 @@ class StudioViewModel(app: Application) : AndroidViewModel(app) {
     fun record() {
         val id = engine.startRecording()
         if (id > 0) {
+            // Keep the mic alive if the user backgrounds the app mid-take.
+            RecordingService.onStopRequested = { stopRecording() }
+            RecordingService.start(getApplication())
             _state.update {
                 it.copy(tracks = it.tracks + TrackUiState(id, "Track ${it.tracks.size + 1}"))
             }
@@ -103,6 +107,7 @@ class StudioViewModel(app: Application) : AndroidViewModel(app) {
 
     fun stopRecording() {
         engine.stopRecording()
+        RecordingService.stop(getApplication())
         // Pull the waveform once the take is finalized.
         viewModelScope.launch {
             delay(60)
@@ -255,6 +260,8 @@ class StudioViewModel(app: Application) : AndroidViewModel(app) {
 
     override fun onCleared() {
         pollJob?.cancel()
+        RecordingService.onStopRequested = null
+        RecordingService.stop(getApplication())
         bluetoothSco.stop()
         engine.release()
         super.onCleared()
