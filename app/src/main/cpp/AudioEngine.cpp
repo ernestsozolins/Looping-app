@@ -11,8 +11,12 @@ namespace looping {
 
 namespace {
 // Per-track recording capacity. Mono float => ~11.5 MB/min. Tunable; this is
-// the documented "memory permitting" ceiling for a single take.
-constexpr int kTrackCapacitySeconds = 180;
+// the documented "memory permitting" ceiling for a single take. Overridable at
+// build time (e.g. for tests) via -DLOOPING_TRACK_CAPACITY_SECONDS.
+#ifndef LOOPING_TRACK_CAPACITY_SECONDS
+#define LOOPING_TRACK_CAPACITY_SECONDS 180
+#endif
+constexpr int kTrackCapacitySeconds = LOOPING_TRACK_CAPACITY_SECONDS;
 
 // Equal-power pan: pan in [-1, +1] -> (left, right) gain.
 inline void panGains(float pan, float vol, float& l, float& r) {
@@ -47,8 +51,14 @@ bool AudioEngine::start() {
 }
 
 void AudioEngine::stop() {
-    closeStreams();
+    closeStreams();   // joins the audio callback — tracks_ is now ours alone
     reclaimRetired();
+    // Compact away tombstoned tracks now that no callback can touch the vector.
+    tracks_.erase(
+        std::remove_if(tracks_.begin(), tracks_.end(),
+                       [](const std::unique_ptr<Track>& t) { return !t || !t->active(); }),
+        tracks_.end());
+    trackCount_.store(static_cast<int32_t>(tracks_.size()), std::memory_order_release);
 }
 
 bool AudioEngine::openStreams() {
@@ -123,7 +133,13 @@ void AudioEngine::onErrorAfterClose(oboe::AudioStream* /*stream*/, oboe::Result 
 // Command queue (UI -> audio thread)
 // --------------------------------------------------------------------------
 Track* AudioEngine::findTrack(int32_t id) const {
-    for (const auto& t : tracks_) if (t && t->id() == id) return t.get();
+    // Iterate only the published, pointer-stable prefix. Safe to call from the
+    // UI thread (setters/getters) concurrently with the audio thread's append.
+    const int32_t n = trackCount_.load(std::memory_order_acquire);
+    for (int32_t i = 0; i < n; ++i) {
+        const Track* t = tracks_[i].get();
+        if (t && t->active() && t->id() == id) return tracks_[i].get();
+    }
     return nullptr;
 }
 
@@ -132,22 +148,25 @@ void AudioEngine::drainCommands() {
     while (commands_.pop(c)) {
         switch (c.type) {
             case CmdType::AddTrack:
-                if (tracks_.size() < kMaxTracks)
+                if (tracks_.size() < kMaxTracks) {
                     tracks_.emplace_back(std::unique_ptr<Track>(c.track));
-                else
-                    retired_.push(c.track);   // over capacity: give it back to free
+                    // Publish AFTER the element is fully constructed.
+                    trackCount_.store(static_cast<int32_t>(tracks_.size()),
+                                      std::memory_order_release);
+                } else {
+                    retired_.push(c.track);   // over lifetime capacity: free it
+                }
                 break;
             case CmdType::RemoveTrack: {
-                for (size_t i = 0; i < tracks_.size(); ++i) {
-                    if (tracks_[i] && tracks_[i]->id() == c.id) {
-                        if (recordingTrack_ == tracks_[i].get()) {
-                            recordingTrack_ = nullptr;
-                            recording_.store(false);
-                        }
-                        retired_.push(tracks_[i].release());
-                        tracks_.erase(tracks_.begin() + i);
-                        break;
+                // Tombstone only — never erase (keeps pointers stable for
+                // concurrent UI readers). Memory is reclaimed in stop().
+                Track* t = findTrack(c.id);
+                if (t) {
+                    if (recordingTrack_ == t) {
+                        recordingTrack_ = nullptr;
+                        recording_.store(false);
                     }
+                    t->setActive(false);
                 }
                 break;
             }
@@ -224,14 +243,19 @@ oboe::DataCallbackResult AudioEngine::onAudioReady(oboe::AudioStream* /*stream*/
     const int64_t loopLen = loopLengthFrames_.load(std::memory_order_relaxed);
     const bool loop = loopEnabled_.load(std::memory_order_relaxed) && loopLen > 0;
 
+    const int32_t nTracks = trackCount_.load(std::memory_order_acquire);
+
     if (playing) {
         // ---- mix all timeline tracks into the stereo output ----
         bool anySolo = false;
-        for (const auto& t : tracks_) if (t && t->soloed()) { anySolo = true; break; }
+        for (int32_t ti = 0; ti < nTracks; ++ti) {
+            const Track* t = tracks_[ti].get();
+            if (t && t->active() && t->soloed()) { anySolo = true; break; }
+        }
 
-        for (const auto& tp : tracks_) {
-            Track* t = tp.get();
-            if (!t || t->muted()) continue;
+        for (int32_t ti = 0; ti < nTracks; ++ti) {
+            Track* t = tracks_[ti].get();
+            if (!t || !t->active() || t->muted()) continue;
             if (anySolo && !t->soloed()) continue;
 
             float lg, rg;
@@ -359,7 +383,12 @@ void AudioEngine::setLoopEnabled(bool enabled) {
 }
 
 void AudioEngine::setLoopLengthFrames(int64_t frames) {
-    loopLengthFrames_.store(frames < 0 ? 0 : frames);
+    if (frames < 0) frames = 0;
+    // A loop can be at most one track-buffer long, so a loop take can hold a
+    // full cycle (keeps the global loop length and per-track length consistent).
+    const int64_t maxFrames = static_cast<int64_t>(kTrackCapacitySeconds) * sampleRate_;
+    if (frames > maxFrames) frames = maxFrames;
+    loopLengthFrames_.store(frames);
 }
 
 // --------------------------------------------------------------------------
@@ -433,19 +462,24 @@ bool AudioEngine::exportStem(int32_t id, const std::string& path) {
 
 bool AudioEngine::exportMaster(const std::string& path) {
     // Determine song length from the furthest-reaching active track.
+    const int32_t n = trackCount_.load(std::memory_order_acquire);
     int64_t songLen = 0;
     bool anySolo = false;
-    for (const auto& t : tracks_) if (t && t->soloed()) { anySolo = true; break; }
-    for (const auto& t : tracks_) {
-        if (!t) continue;
+    for (int32_t i = 0; i < n; ++i) {
+        const Track* t = tracks_[i].get();
+        if (t && t->active() && t->soloed()) { anySolo = true; break; }
+    }
+    for (int32_t i = 0; i < n; ++i) {
+        const Track* t = tracks_[i].get();
+        if (!t || !t->active()) continue;
         songLen = std::max(songLen, t->startFrame() + static_cast<int64_t>(t->length()));
     }
     if (songLen <= 0) return false;
 
     std::vector<float> mix(static_cast<size_t>(songLen) * 2, 0.0f);
-    for (const auto& tp : tracks_) {
-        Track* t = tp.get();
-        if (!t || t->muted()) continue;
+    for (int32_t i = 0; i < n; ++i) {
+        Track* t = tracks_[i].get();
+        if (!t || !t->active() || t->muted()) continue;
         if (anySolo && !t->soloed()) continue;
         float lg, rg; panGains(t->pan(), t->volume(), lg, rg);
         const int64_t start = t->startFrame();

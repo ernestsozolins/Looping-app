@@ -10,7 +10,6 @@ find_package(oboe REQUIRED CONFIG)
 add_library(looping SHARED
         native-lib.cpp
         AudioEngine.cpp
-        Track.cpp
         Metronome.cpp
         WavIo.cpp
         LatencyCalibrator.cpp)

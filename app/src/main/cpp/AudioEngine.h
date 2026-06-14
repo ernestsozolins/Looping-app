@@ -129,8 +129,14 @@ private:
     int32_t requestedInputDeviceId_  = oboe::kUnspecified;
     int32_t requestedOutputDeviceId_ = oboe::kUnspecified;
 
-    // Tracks (owned by the audio thread)
+    // Tracks. The audio thread only ever APPENDS (capacity reserved, so the
+    // storage never moves and existing elements are pointer-stable). Removal
+    // tombstones a track (Track::setActive(false)); the slot and its memory are
+    // not reclaimed until stop(), when the callback is quiesced. `trackCount_`
+    // is published with release so UI-thread readers can iterate [0,count)
+    // race-free against the audio thread's append.
     std::vector<std::unique_ptr<Track>> tracks_;
+    std::atomic<int32_t> trackCount_{0};
     std::atomic<int32_t> nextTrackId_{1};
 
     // Transport / record state (read on audio thread)

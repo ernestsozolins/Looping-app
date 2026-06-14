@@ -40,6 +40,8 @@ public:
     size_t   capacity() const { return samples_.size(); }
     int64_t  loopLen() const { return loopLen_.load(std::memory_order_relaxed); }
     bool     isLoop()  const { return loopLen_.load(std::memory_order_relaxed) > 0; }
+    bool     active()  const { return active_.load(std::memory_order_acquire); }
+    void     setActive(bool a) { active_.store(a, std::memory_order_release); }
 
     const float* data() const { return samples_.data(); }
     float        sampleAt(size_t i) const { return samples_[i]; }
@@ -72,6 +74,12 @@ public:
     // a fixed loop window; un-punched regions stay silent. length is fixed to
     // the loop length so the track always plays the full cycle.
     void beginLoopRecording(int64_t startFrame, int64_t loopLen) {
+        // Never let the playable length exceed the allocated buffer, or readers
+        // (mixer/waveform/export) would run past the end. Frames beyond capacity
+        // are simply not held.
+        const int64_t cap = static_cast<int64_t>(samples_.size());
+        if (loopLen > cap) loopLen = cap;
+        if (loopLen < 0) loopLen = 0;
         startFrame_.store(startFrame, std::memory_order_relaxed);
         loopLen_.store(loopLen, std::memory_order_relaxed);
         length_.store(static_cast<size_t>(loopLen), std::memory_order_release);
@@ -92,6 +100,7 @@ private:
     std::atomic<int64_t> startFrame_{0};   // global timeline frame where playback begins
     std::atomic<size_t>  length_{0};       // number of valid frames in samples_
     std::atomic<int64_t> loopLen_{0};      // >0 => loop-resident (sound-on-sound)
+    std::atomic<bool>    active_{true};    // false => tombstoned (skipped in mix)
 
     std::vector<float>   samples_;         // mono PCM, pre-allocated to capacity
 };
